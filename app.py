@@ -5,13 +5,15 @@ import os
 import random
 import sqlite3
 import time
-from flask import Flask, jsonify, make_response, render_template_string, request
+from flask import Flask, jsonify, make_response, render_template_string, request, session
+from werkzeug.security import generate_password_hash, check_password_hash
 import requests
 
 app = Flask(__name__)
 app.json.ensure_ascii = False
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.environ.get("DB_PATH", "/tmp/kandi_phone.db")
+DB_PATH = os.environ.get("DB_PATH", os.path.join(BASE_DIR, "kandi.db"))
+
 KEY_PATH = os.path.join(BASE_DIR, "serviceAccountKey.json")
 
 _token_cache = {"token": None, "exp": 0, "project_id": None}
@@ -19,6 +21,11 @@ _token_cache = {"token": None, "exp": 0, "project_id": None}
 
 def _b64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("utf-8")
+from recharge_handler import recharge_bp
+app.register_blueprint(recharge_bp)
+
+from payments_handler import payments_bp
+app.register_blueprint(payments_bp)
 
 
 def _load_service_account():
@@ -590,7 +597,18 @@ HTML_PAGE = """
   </div>
 
   <div id="sec-admin" class="hidden">
-    <div class="page-head"><span>ادارة العملاء والموافقة والتغذية</span><button class="back-btn" onclick="openPage('home')">العودة للرئيسية</button></div>
+      <div class="card" style="margin:12px;">
+        <div style="font-weight:bold;color:#991b1b;margin-bottom:10px;">
+          طلبات ترخيص الأجهزة الجديدة
+        </div>
+        <button class="sec-btn" onclick="loadDeviceRequests()">تحديث طلبات الأجهزة</button>
+        <div id="deviceReviewMsg" class="msg"></div>
+        <div id="deviceReviewBody" style="margin-top:10px;">
+          اضغط تحديث طلبات الأجهزة لعرض الطلبات المعلقة.
+        </div>
+      </div>
+
+<div class="page-head"><span>ادارة العملاء والموافقة والتغذية</span><button class="back-btn" onclick="openPage('home')">العودة للرئيسية</button></div>
     <div style="padding:12px;">
       <div class="card">
         <div style="font-weight:bold; color:#991b1b;">الموافقة على طلبات الانتظار وتغذية حسابات العملاء</div>
@@ -648,7 +666,7 @@ HTML_PAGE = """
         </div>
         <div id="profileMsg" class="msg"></div>
       </div>
-      <div class="card">
+<div class="card">
         <div style="font-weight:bold; color:#991b1b; margin-bottom:6px;">الصلاحيات والتفويض</div>
         <div class="perm-row"><span>صلاحية الكبينة والباقات</span><span class="perm-badge">مفعّل</span></div>
         <div class="perm-row"><span>صلاحية كبينة WIFI والكروت</span><span class="perm-badge">مفعّل</span></div>
@@ -963,11 +981,26 @@ HTML_PAGE = """
       await loadWifiCards();
       showBox(msgEl, `تم الشراء! كود الكرت: ${data.card_code} | الفئة: ${data.tier_label} | السعر المخصوم: ${data.price} ريال | الرصيد المتبقي: ${data.balance_after} ريال`);
     }
+    function getKandiDeviceId() {
+      let id = localStorage.getItem("kandi_device_id");
+      if (!id) {
+        id = (crypto.randomUUID ? crypto.randomUUID() :
+          "kd-" + Date.now() + "-" + Math.random().toString(36).slice(2)) +
+          "-" + Math.random().toString(36).slice(2);
+        localStorage.setItem("kandi_device_id", id);
+      }
+      return id;
+    }
+
     async function doLogin() {
       const msgEl = document.getElementById("authMsg");
       const res = await fetch("/account/login", {
         method: "POST", headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({ identifier: document.getElementById("loginIdentifier").value.trim(), password: document.getElementById("loginPassword").value.trim() })
+        body: JSON.stringify({
+          identifier: document.getElementById("loginIdentifier").value.trim(),
+          password: document.getElementById("loginPassword").value.trim(),
+          device_id: getKandiDeviceId()
+        })
       });
       const data = await res.json();
       if (!res.ok) { isApprovedSession = false; return showBox(msgEl, data.detail || "تعذر الدخول", true); }
@@ -978,7 +1011,7 @@ HTML_PAGE = """
       const msgEl = document.getElementById("authMsg");
       const payload = {
         account_number: document.getElementById("newAcc").value.trim(), name: document.getElementById("newName").value.trim(),
-        phone: document.getElementById("newPhone").value.trim(), pin: document.getElementById("newPin").value.trim() || "1234"
+        phone: document.getElementById("newPhone").value.trim(), pin: document.getElementById("newPin").value.trim()
       };
       const res = await fetch("/account/signup", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload) });
       const data = await res.json();
@@ -990,7 +1023,7 @@ HTML_PAGE = """
       const res = await fetch("/account/recover-phone", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ phone: document.getElementById("recPhone").value.trim() }) });
       const data = await res.json();
       if (!res.ok) return showBox(msgEl, data.detail || "لم يتم العثور على حساب", true);
-      showBox(msgEl, `الحساب: ${data.name} | رقم الحساب: ${data.account_number} | كلمة المرور: ${data.pin} | الحالة: ${data.status === "approved" ? "مفعّل" : "بانتظار الموافقة"}`);
+      showBox(msgEl, data.detail || "استعادة كلمة المرور غير متاحة حاليًا. يرجى مراجعة الإدارة.");
     }
     async function loadAccount() {
       if (!currentAcc) return;
@@ -1019,6 +1052,166 @@ HTML_PAGE = """
         tbody.appendChild(tr);
       });
     }
+
+    async function loadPaymentRequests() {
+      const box = document.getElementById("paymentReviewBody");
+      const msg = document.getElementById("paymentReviewMsg");
+      box.textContent = "جارٍ تحميل الطلبات...";
+      try {
+        const res = await fetch("/payments/review");
+        const data = await res.json();
+        if (!res.ok) {
+          box.textContent = data.error || "غير مصرح بعرض الطلبات";
+          return;
+        }
+
+        const items = data.requests || [];
+        if (!items.length) {
+          box.textContent = "لا توجد طلبات معلقة حالياً.";
+          return;
+        }
+
+        box.replaceChildren();
+        for (const item of items) {
+          const card = document.createElement("div");
+          card.className = "card";
+          card.style.margin = "8px 0";
+          card.style.padding = "10px";
+
+          const fields = [
+            ["الحساب", item.account_number],
+            ["وسيلة الدفع", item.provider],
+            ["المبلغ", item.amount + " ريال"],
+            ["رقم الحوالة", item.reference],
+            ["هاتف المرسل", item.sender_phone],
+            ["وقت الطلب", item.created_at || ""]
+          ];
+
+          for (const [label, value] of fields) {
+            const row = document.createElement("div");
+            row.textContent = label + ": " + String(value ?? "");
+            card.appendChild(row);
+          }
+
+          const approve = document.createElement("button");
+          approve.className = "ok-btn";
+          approve.textContent = "اعتماد بعد التحقق";
+          approve.onclick = () => reviewPaymentRequest(item.id, "approve");
+
+          const reject = document.createElement("button");
+          reject.className = "btn-red";
+          reject.textContent = "رفض الطلب";
+          reject.onclick = () => reviewPaymentRequest(item.id, "reject");
+
+          card.append(approve, reject);
+          box.appendChild(card);
+        }
+      } catch (e) {
+        box.textContent = "تعذر الاتصال بالخادم.";
+      }
+    }
+
+    async function reviewPaymentRequest(id, decision) {
+      const action = decision === "approve" ? "اعتماد هذا الطلب وإضافة الرصيد؟" : "رفض هذا الطلب؟";
+      if (!confirm(action)) return;
+
+      const msg = document.getElementById("paymentReviewMsg");
+      try {
+        const res = await fetch("/payments/review/" + encodeURIComponent(id), {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({decision})
+        });
+        const data = await res.json();
+
+        if (!res.ok) {
+          showBox(msg, data.error || "تعذرت مراجعة الطلب", true);
+          return;
+        }
+
+        showBox(msg, data.message || "تمت مراجعة الطلب");
+        await loadPaymentRequests();
+        if (typeof loadAdminUsers === "function") await loadAdminUsers();
+        if (typeof loadAll === "function") await loadAll();
+      } catch (e) {
+        showBox(msg, "تعذر الاتصال بالخادم", true);
+      }
+    }
+
+    async function loadDeviceRequests() {
+      const box = document.getElementById("deviceReviewBody");
+      const msg = document.getElementById("deviceReviewMsg");
+      if (!box) return;
+      box.textContent = "جارٍ تحميل طلبات الأجهزة...";
+      try {
+        const res = await fetch("/devices/review");
+        const data = await res.json();
+        if (!res.ok) {
+          box.textContent = data.detail || data.error || "غير مصرح بعرض طلبات الأجهزة";
+          return;
+        }
+        const items = data.requests || [];
+        if (!items.length) {
+          box.textContent = "لا توجد طلبات أجهزة معلقة حالياً.";
+          return;
+        }
+        box.replaceChildren();
+        for (const item of items) {
+          const card = document.createElement("div");
+          card.className = "card";
+          card.style.margin = "8px 0";
+          card.style.padding = "10px";
+
+          const rows = [
+            ["الحساب", item.account_number],
+            ["معرّف الطلب", item.request_id],
+            ["وقت الطلب", item.created_at || ""]
+          ];
+          for (const [label, val] of rows) {
+            const div = document.createElement("div");
+            div.textContent = label + ": " + String(val ?? "");
+            card.appendChild(div);
+          }
+
+          const approveBtn = document.createElement("button");
+          approveBtn.className = "ok-btn";
+          approveBtn.textContent = "ترخيص الجهاز";
+          approveBtn.onclick = () => reviewDeviceRequest(item.request_id, "approve");
+
+          const rejectBtn = document.createElement("button");
+          rejectBtn.className = "btn-red";
+          rejectBtn.textContent = "رفض الجهاز";
+          rejectBtn.onclick = () => reviewDeviceRequest(item.request_id, "reject");
+
+          card.append(approveBtn, rejectBtn);
+          box.appendChild(card);
+        }
+      } catch (e) {
+        box.textContent = "تعذر الاتصال بالخادم.";
+      }
+    }
+
+    async function reviewDeviceRequest(requestId, decision) {
+      const msg = document.getElementById("deviceReviewMsg");
+      const promptText = decision === "approve" ? "اعتماد وترخيص هذا الجهاز؟" : "رفض طلب هذا الجهاز؟";
+      if (!confirm(promptText)) return;
+      try {
+        const res = await fetch("/devices/review/" + encodeURIComponent(requestId), {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({ decision })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          return showBox(msg, data.detail || data.error || "تعذرت مراجعة طلب الجهاز", true);
+        }
+        showBox(msg, decision === "approve" ? "تم ترخيص الجهاز بنجاح" : "تم رفض طلب الجهاز");
+        await loadDeviceRequests();
+      } catch (e) {
+        showBox(msg, "تعذر الاتصال بالخادم", true);
+      }
+    }
+
     async function loadAdminUsers() {
       const res = await fetch("/admin/users");
       const data = await res.json();
@@ -1043,17 +1236,76 @@ HTML_PAGE = """
     }
     async function adminTopup() {
       const msgEl = document.getElementById("adminMsg");
-      const acc = document.getElementById("admAcc").value.trim();
-      const amount = parseFloat(document.getElementById("admAmount").value);
-      const res = await fetch("/account/topup", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ account_number: acc, amount, note: "تغذية من المدير" }) });
+      const account_number = document.getElementById("admAcc").value.trim();
+      const amount = Number(document.getElementById("admAmount").value);
+      if (!account_number || !amount || amount <= 0) {
+        return showBox(msgEl, "أدخل رقم حساب العميل ومبلغ التغذية", true);
+      }
+      const res = await fetch("/payments/admin-topup", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ account_number, amount })
+      });
       const data = await res.json();
-      if (!res.ok) return showBox(msgEl, data.detail || "تعذرت التغذية", true);
-      showBox(msgEl, `تمت تغذية حساب العميل ${acc} بمبلغ ${amount} ريال — الرصيد الحالي: ${data.new_balance} ريال`);
+      if (!res.ok) return showBox(msgEl, data.error || data.detail || "تعذرت التغذية", true);
       document.getElementById("admAmount").value = "";
-      loadAdminUsers();
-      if (currentAcc === acc) loadAccount();
+      showBox(msgEl, data.message || "تمت تغذية الحساب بنجاح");
+      await loadAdminUsers();
     }
-    async function loadAll() { await loadAccount(); await loadReports(); }
+
+  try {
+    const res = await fetch("/payments/admin-topup", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (!res.ok) return showBox(msg, data.error || "تعذر إرسال الطلب", true);
+
+    showBox(msg, data.message || "تم إرسال الطلب");
+    document.getElementById("paymentAmount").value = "";
+    document.getElementById("paymentReference").value = "";
+    document.getElementById("paymentSenderPhone").value = "";
+    await loadMyPayments();
+  } catch (e) {
+    showBox(msg, "تعذر الاتصال بالخادم", true);
+  }
+}
+
+    const items = data.requests || [];
+    if (!items.length) {
+      box.textContent = "لا توجد طلبات تغذية حتى الآن.";
+      return;
+    }
+
+    const labels = {
+      pending: "قيد المراجعة",
+      approved: "تمت الموافقة",
+      rejected: "مرفوض"
+    };
+
+    box.innerHTML = items.map(item => `
+      <div class="card" style="margin:8px 0;padding:10px;">
+        <div>الوسيلة: ${escapePaymentText(item.provider)}</div>
+        <div>المبلغ: ${Number(item.amount).toLocaleString("en-US")} ريال</div>
+        <div>رقم الحوالة: ${escapePaymentText(item.reference)}</div>
+        <div>الحالة: ${labels[item.status] || "غير معروفة"}</div>
+        <div style="font-size:11px;color:#777;">${escapePaymentText(item.created_at || "")}</div>
+      </div>
+    `).join("");
+  } catch (e) {
+    box.textContent = "تعذر الاتصال بالخادم";
+  }
+}
+
+function escapePaymentText(value) {
+  return String(value ?? "").replace(/[&<>"']/g, ch => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;",
+    '"': "&quot;", "'": "&#39;"
+  }[ch]));
+}
+
+async function loadAll() { await loadAccount(); await loadReports(); }
     renderFouriTiers(); renderCabinPackages(); renderTelecomPackages();
   </script>
 </body>
@@ -1068,71 +1320,182 @@ def home():
 
 @app.get("/account/<account_number>")
 def get_account(account_number):
-    with get_db() as conn:
-        u = conn.execute("SELECT account_number, name, phone, status, balance FROM users WHERE account_number = ?", (account_number,)).fetchone()
-        return jsonify(dict(u)) if u else (jsonify({"detail": "الحساب غير موجود"}), 404)
+    try:
+        import central_db
+        u = central_db.get_user(account_number)
+
+        if not u:
+            return jsonify({"detail": "الحساب غير موجود"}), 404
+
+        return jsonify({
+            "account_number": str(u.get("account_number", account_number)),
+            "name": u.get("name", ""),
+            "phone": u.get("phone", ""),
+            "status": u.get("status", ""),
+            "balance": u.get("balance", 0)
+        })
+    except Exception:
+        app.logger.exception("Firebase account read failed")
+        return jsonify({"detail": "تعذر تحميل بيانات الحساب المركزية"}), 503
+
 
 
 @app.post("/account/update")
 def update_account():
-    data = request.get_json(force=True)
-    acc = str(data.get("account_number", "")).strip()
+    data = request.get_json(silent=True) or {}
+    acc = str(session.get("account_number", "")).strip()
+
+    if not acc:
+        return jsonify({"detail": "انتهت جلسة الدخول، سجّل الدخول مجدداً"}), 401
+
     new_name = str(data.get("name", "")).strip()
     new_pin = str(data.get("pin", "")).strip()
-    with get_db() as conn:
-        u = conn.execute("SELECT account_number, name, phone, pin, status, balance, created_at FROM users WHERE account_number = ?", (acc,)).fetchone()
-        if not u:
-            return jsonify({"detail": "الحساب غير موجود"}), 404
-        name_val = new_name or u["name"]
-        pin_val = new_pin or u["pin"]
-        conn.execute("UPDATE users SET name = ?, pin = ? WHERE account_number = ?", (name_val, pin_val, acc))
-        conn.commit()
-        upd = dict(u)
-        upd["name"] = name_val
-        upd["pin"] = pin_val
-        sync_user(upd)
-    return jsonify({"updated": True})
+
+    if not new_name and not new_pin:
+        return jsonify({"detail": "لا توجد بيانات لتحديثها"}), 400
+
+    try:
+        import central_db
+
+        if new_name:
+            central_db.update_user_profile(acc, name=new_name)
+
+        if new_pin:
+            if len(new_pin) < 6:
+                return jsonify({"detail": "كلمة المرور الجديدة يجب ألا تقل عن 6 أحرف"}), 400
+
+            password_hash = generate_password_hash(new_pin)
+            central_db.update_user_password(acc, password_hash)
+
+        return jsonify({"updated": True})
+
+    except ValueError as e:
+        return jsonify({"detail": str(e)}), 400
+    except Exception:
+        app.logger.exception("Firebase account update failed")
+        return jsonify({"detail": "تعذر تحديث بيانات الحساب المركزية"}), 503
 
 
 @app.post("/account/login")
 def login():
-    data = request.get_json(force=True)
+    data = request.get_json(silent=True) or {}
     identifier = str(data.get("identifier", "")).strip()
     password = str(data.get("password", "")).strip()
+
     if not identifier or not password:
-        return jsonify({"detail": "أدخل اسم الدخول أو رقم الهاتف وكلمة المرور"}), 400
-    with get_db() as conn:
-        u = conn.execute(
-            "SELECT account_number, name, phone, pin, status, balance FROM users WHERE account_number = ? OR phone = ? ORDER BY id DESC",
-            (identifier, identifier),
-        ).fetchone()
-        if not u:
-            return jsonify({"detail": "اسم الدخول أو رقم الهاتف غير موجود"}), 404
-        if u["pin"] != password:
+        return jsonify({
+            "detail": "أدخل رقم الحساب أو الهاتف وكلمة المرور"
+        }), 400
+
+    try:
+        import central_db
+
+        user = central_db.get_user(identifier)
+
+        if not user:
+            matches = [
+                u for u in central_db.list_users()
+                if str(u.get("phone", "")).strip() == identifier
+            ]
+
+            if len(matches) > 1:
+                return jsonify({
+                    "detail": "رقم الهاتف مرتبط بأكثر من حساب، راجع الإدارة"
+                }), 409
+
+            user = matches[0] if matches else None
+
+        if not user:
+            return jsonify({
+                "detail": "الحساب أو رقم الهاتف غير موجود"
+            }), 404
+
+        stored_hash = str(user.get("password_hash", "")).strip()
+
+        if stored_hash:
+            password_ok = check_password_hash(stored_hash, password)
+        else:
+            # دعم مؤقت للحسابات القديمة حتى تتم ترقية كلمات مرورها.
+            password_ok = str(user.get("pin", "")) == password
+
+        if not password_ok:
             return jsonify({"detail": "كلمة المرور غير صحيحة"}), 401
-        if u["status"] != "approved":
-            return jsonify({"detail": f"الحساب بانتظار موافقة الإدارة (رقم الهاتف: {u['phone']})"}), 403
-        return jsonify({"account_number": u["account_number"], "name": u["name"], "balance": u["balance"]})
+
+        if user.get("status") != "approved":
+            return jsonify({
+                "detail": "الحساب بانتظار موافقة الإدارة"
+            }), 403
+
+        device_id = str(data.get("device_id", "")).strip()
+        from device_handler import check_device_login
+        device_ok, device_message = check_device_login(
+            str(user.get("account_number", identifier)), device_id
+        )
+        if not device_ok:
+            return jsonify({"detail": device_message, "device_pending": True}), 403
+
+        return jsonify({
+            "account_number": str(user.get("account_number", "")),
+            "name": user.get("name", ""),
+            "balance": user.get("balance", 0)
+        })
+
+    except Exception:
+        app.logger.exception("Firebase login failed")
+        return jsonify({
+            "detail": "تعذر الاتصال بقاعدة البيانات المركزية"
+        }), 503
 
 
 @app.post("/account/signup")
 def signup():
-    data = request.get_json(force=True)
+    data = request.get_json(silent=True) or {}
+
     acc = str(data.get("account_number", "")).strip()
     name = str(data.get("name", "")).strip()
     phone = str(data.get("phone", "")).strip()
-    pin = str(data.get("pin", "1234")).strip() or "1234"
-    if not acc or not name or not phone:
-        return jsonify({"detail": "أدخل رقم الحساب والاسم ورقم الهاتف"}), 400
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    with get_db() as conn:
-        if conn.execute("SELECT id FROM users WHERE account_number = ?", (acc,)).fetchone():
-            return jsonify({"detail": "رقم الحساب موجود مسبقاً"}), 400
-        conn.execute("INSERT INTO users (account_number, name, phone, pin, status, balance, created_at) VALUES (?, ?, ?, ?, 'pending', 0.0, ?)", (acc, name, phone, pin, now))
-        conn.commit()
-    sync_user({"account_number": acc, "name": name, "phone": phone, "pin": pin, "status": "pending", "balance": 0.0, "created_at": now})
-    return jsonify({"account_number": acc, "name": name, "phone": phone, "status": "pending"})
+    pin = str(data.get("pin", "")).strip()
 
+    if not acc or not name or not phone or not pin:
+        return jsonify({
+            "detail": "أدخل رقم الحساب والاسم والهاتف وكلمة المرور"
+        }), 400
+
+    if len(pin) < 6:
+        return jsonify({
+            "detail": "كلمة المرور يجب ألا تقل عن 6 أحرف"
+        }), 400
+
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+    user_data = {
+        "account_number": acc,
+        "name": name,
+        "phone": phone,
+        "password_hash": generate_password_hash(pin),
+        "status": "pending",
+        "balance": 0.0,
+        "created_at": now
+    }
+
+    try:
+        import central_db
+        central_db.create_user(user_data)
+
+        return jsonify({
+            "account_number": acc,
+            "name": name,
+            "phone": phone,
+            "status": "pending"
+        }), 201
+
+    except ValueError as e:
+        return jsonify({"detail": str(e)}), 409
+    except Exception:
+        app.logger.exception("Firebase signup failed")
+        return jsonify({
+            "detail": "تعذر إنشاء الحساب في قاعدة البيانات المركزية"
+        }), 503
 
 @app.post("/account/recover-phone")
 def recover_phone():
@@ -1302,6 +1665,13 @@ def reports(account_number):
         rows = conn.execute("SELECT id, provider, service_type, target, package_or_bill, amount, balance_after, status, created_at FROM transactions WHERE account_number = ? ORDER BY id DESC", (account_number,)).fetchall()
     return jsonify({"transactions": [dict(r) for r in rows]})
 
+
+
+from device_handler import devices_bp
+app.register_blueprint(devices_bp)
+
+from security_layer import install_security
+install_security(app, get_db)
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "8000"))
